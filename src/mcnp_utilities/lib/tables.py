@@ -3,7 +3,7 @@
 from os import linesep, system, remove
 from os.path import exists
 from pandas import DataFrame as PandasDataFrame
-from polars import DataFrame as PolarsDataFrame
+from polars import DataFrame as PolarsDataFrame, Series as PolarsSeries, Object as PolarsObject
 from uncertainties import ufloat
 from typing import Union, Any
 
@@ -66,32 +66,94 @@ class PrintedTable:
     self.title = title
     self.center_headers = center_headers
     if isinstance(df, dict):
-      self.df = PandasDataFrame(df)
-    else:
-      self.df = df
+      df = PandasDataFrame(df)
+
+    if not isinstance(df, (PandasDataFrame, PolarsDataFrame)):
+      raise TypeError("df must be a dict, pandas DataFrame, or polars DataFrame")
+
+    headers = [str(column) for column in df.columns]
+    if len(headers) != len(set(headers)):
+      raise ValueError("Column names must be unique after conversion to strings")
+
+    # Keep changes to column names internal to PrintedTable.
+    self.df = (
+      df.copy()
+      if isinstance(df, PandasDataFrame)
+      else df.clone()
+    )
+    self.df.columns = headers
     self.column_formatter_dict = column_formatter_dict
     self.reset_table()
-    self.alignment = ['^' for _ in range(len(self.headers))] if not alignment else alignment
+    self.alignment = alignment if alignment else ['^'] * len(self.headers)
 
   def compute_column_widths(self):
     self.column_widths = [max([len(self.headers[j])] + [len(self.elements[i][j]) for i in range(self.nrows)]) for j in range(self.ncols)]
 
   def transpose(self, new_first_header=None):
     old_headers = list(self.df.columns)
-    new_headers = [new_first_header if new_first_header is not None else self.headers[0]] + list(self.df[self.headers[0]])
-    self.df = self.df.transpose()
-    self.df.insert(0, new_first_header, old_headers)
-    self.df.drop(old_headers[0], inplace=True)
-    self.df.columns = [str(h) for h in new_headers]
+    if not old_headers:
+      raise ValueError("Cannot transpose a table with no columns")
+
+    is_pandas = isinstance(self.df, PandasDataFrame)
+
+    # Read columns independently to preserve their scalar types.
+    columns = [
+      self.df[c].tolist() if is_pandas else self.df[c].to_list()
+      for c in old_headers
+    ]
+
+    first_header = (
+      old_headers[0]
+      if new_first_header is None
+      else str(new_first_header)
+    )
+    new_headers = [first_header] + [str(value) for value in columns[0]]
+
+    # Validate before modifying any table state.
+    if len(new_headers) != len(set(new_headers)):
+      raise ValueError(
+        "Transposed column names must be unique after conversion to strings"
+      )
+
+    # Original column names become the first column.
+    data = {first_header: old_headers[1:]}
+
+    # Each original row becomes a column, excluding its header value.
+    for i, header in enumerate(new_headers[1:]):
+      data[header] = [column[i] for column in columns[1:]]
+
+    # Preserve mixed scalar types rather than coercing them.
+    if is_pandas:
+      transposed = PandasDataFrame(data, dtype=object)
+    else:
+      transposed = PolarsDataFrame([
+        PolarsSeries(name, values, dtype=PolarsObject)
+        for name, values in data.items()
+      ])
+
+    self.df = transposed
     self.column_formatter_dict = {}
     self.reset_table()
-    self.alignment = ['^' for _ in range(len(self.headers))]
+    self.alignment = ["^"] * len(self.headers)
 
   def reset_table(self):
-    self.headers = [str(h) for h in self.df.columns]
-    self.column_formatter_dict = {c : str if c not in self.column_formatter_dict else self.column_formatter_dict[c] for c in self.headers}
+    self.headers = list(self.df.columns)
+    self.column_formatter_dict = {
+      c: self.column_formatter_dict.get(c, str)
+      for c in self.headers
+    }
     self.nrows, self.ncols = len(self.df), len(self.headers)
-    self.elements = [[self.column_formatter_dict[c](self.df.iloc[i][c] if isinstance(self.df, PandasDataFrame) else self.df[c][i]) for c in self.headers] for i in range(len(self.df))]
+
+    is_pandas = isinstance(self.df, PandasDataFrame)
+    self.elements = [
+      [
+        self.column_formatter_dict[c](
+          self.df[c].iloc[i] if is_pandas else self.df[c][i]
+        )
+        for c in self.headers
+      ]
+      for i in range(self.nrows)
+    ]
     self.compute_column_widths()
 
   def bold_headers(self):
@@ -122,6 +184,64 @@ class PrintedTable:
   def get_column(self, index):
     return [self.elements[i][index] for i in range(len(self.elements))]
 
+  def _prepare_latex(
+      self,
+      table_type,
+      escape_special_chars,
+      elements_in_math_mode,
+      bold_headers,
+      hlines
+    ) -> str:
+    if table_type not in ['builtin', 'booktabs']:
+      raise AssertionError(f'Unrecognized table type "{table_type}"!')
+
+    if escape_special_chars not in escape_special_chars_opts:
+      raise AssertionError(f'Argument "escape_special_chars" must be one of {escape_special_chars_opts}!')
+
+    if escape_special_chars != 'none':
+      self.escape_special_chars(escape_special_chars)
+    if elements_in_math_mode:
+      self.elements_in_math_mode()
+    if bold_headers:
+      self.bold_headers()
+
+    bar_str = r" \hline" if hlines else ""
+    if table_type == 'booktabs':
+      if hlines:
+        print('Warning: Argument "hlines" is ignored for booktabs tables!')
+      bar_str = ""
+
+    return bar_str
+
+  def _latex_column_spec(self, table_type, outer_box) -> str:
+    border = "|" if outer_box else ""
+    separator = "|" if table_type == "builtin" else ""
+    columns = separator.join(alignment_map[a] for a in self.alignment)
+    return f"{border}{columns}{border}"
+
+  def _latex_row(self, values, indent="", suffix="") -> str:
+    cells = " & ".join(
+      f"{values[j]:<{self.column_widths[j]}}"
+      for j in range(self.ncols)
+    )
+    return indent + cells + r" \\" + suffix
+
+  def _append_latex_rule(self, lines, position, table_type, outer_box, indent="") -> None:
+    if table_type == "booktabs":
+      rule = {
+        "top": r"\toprule",
+        "middle": r"\midrule",
+        "bottom": r"\bottomrule",
+      }[position]
+      lines.append(indent + rule)
+    elif outer_box and position != "middle":
+      lines.append(indent + r"\hline")
+
+  def _finish_latex(self, lines, indentation_level, indentation_size) -> str:
+    self.reset_table()
+    prefix = (" " * indentation_size) * indentation_level
+    return linesep.join(f"{prefix}{line}" for line in lines)
+
   def to_latex_table(
       self,
       label:                   str  = '',
@@ -142,23 +262,14 @@ class PrintedTable:
       elements_in_math_mode:   bool = False
     ) -> str:
 
-    if table_type not in ['builtin', 'booktabs']:
-      raise AssertionError(f'Unrecognized table type "{table_type}"!')
-
-    if escape_special_chars not in escape_special_chars_opts:
-      raise AssertionError(f'Argument "escape_special_chars" must be one of {escape_special_chars_opts}!')
-
-    if escape_special_chars != 'none':
-      self.escape_special_chars(escape_special_chars)
-    if elements_in_math_mode:
-      self.elements_in_math_mode()
-    if bold_headers:
-      self.bold_headers()
-    bar_str, lines = r" \hline" if hlines else "", []
-    if table_type == 'booktabs':
-      if hlines:
-        print('Warning: Argument "hlines" is ignored for booktabs tables!')
-      bar_str = ""
+    bar_str = self._prepare_latex(
+      table_type=table_type,
+      escape_special_chars=escape_special_chars,
+      elements_in_math_mode=elements_in_math_mode,
+      bold_headers=bold_headers,
+      hlines=hlines,
+    )
+    lines = []
 
     indent_level = 0
 
@@ -179,21 +290,21 @@ class PrintedTable:
     if resize is not None:
       lines.append(f'{" " * indentation_size * indent_level}\\resizebox{{{resize}\\textwidth}}{{!}}{{%')
       indent_level += 1
-    lines.append(f'{" " * indentation_size * indent_level}\\begin{{{tabular_env}}}{"" if not tabular_env_opts else f"[{tabular_env_opts}]"}{{{("|" if outer_box else "") + ("|" if table_type == "builtin" else "").join([alignment_map[al] for al in self.alignment]) + ("|" if outer_box else "")}}}')
+    column_spec = self._latex_column_spec(table_type, outer_box)
+    tabular_options = f"[{tabular_env_opts}]" if tabular_env_opts else ""
+    lines.append(
+      f'{" " * indentation_size * indent_level}'
+      f'\\begin{{{tabular_env}}}{tabular_options}{{{column_spec}}}'
+    )
     indent_level += 1
-    if table_type == 'booktabs':
-      lines.append(f'{" " * indentation_size * indent_level}\\toprule')
-    elif outer_box:
-      lines.append(f'{" " * indentation_size * indent_level}\\hline')
-    lines.append(f'{" " * indentation_size * indent_level}{" & ".join(f"{self.headers[j]:<{self.column_widths[j]}}" for j in range(self.ncols))} \\\\{bar_str if not table_type == "booktabs" else ""}')
-    if table_type == 'booktabs':
-      lines.append(f'{" " * indentation_size * indent_level}\\midrule')
+    row_indent = " " * indentation_size * indent_level
+    self._append_latex_rule(lines, "top", table_type, outer_box, row_indent)
+    lines.append(self._latex_row(self.headers, row_indent, bar_str))
+    self._append_latex_rule(lines, "middle", table_type, outer_box, row_indent)
     for i in range(self.nrows):
-      lines.append(f'{" " * indentation_size * indent_level}{" & ".join(f"{self.elements[i][j]:<{self.column_widths[j]}}" for j in range(self.ncols))} \\\\{bar_str if i+1 != self.nrows else ""}')
-    if table_type == 'booktabs':
-      lines.append(f'{" " * indentation_size * indent_level}\\bottomrule')
-    elif outer_box:
-      lines.append(f'{" " * indentation_size * indent_level}\\hline')
+      suffix = bar_str if i + 1 != self.nrows else ""
+      lines.append(self._latex_row(self.elements[i], row_indent, suffix))
+    self._append_latex_rule(lines, "bottom", table_type, outer_box, row_indent)
     indent_level -= 1
     lines.append(f'{" " * indentation_size * indent_level}\\end{{{tabular_env}}}{"%" if resize is not None else ""}')
     indent_level -= 1
@@ -204,8 +315,7 @@ class PrintedTable:
     else:
       lines.append(rf'\end{{table}}')
 
-    self.reset_table()
-    return linesep.join([f'{(" " * indentation_size) * indentation_level}{line}' for line in lines])
+    return self._finish_latex(lines, indentation_level, indentation_size)
 
   def to_latex_subtable(
       self,
@@ -225,23 +335,14 @@ class PrintedTable:
       elements_in_math_mode: bool = False
     ) -> str:
 
-    if table_type not in ['builtin', 'booktabs']:
-      raise AssertionError(f'Unrecognized table type "{table_type}"!')
-
-    if escape_special_chars not in escape_special_chars_opts:
-      raise AssertionError(f'Argument "escape_special_chars" must be one of {escape_special_chars_opts}!')
-
-    if escape_special_chars != 'none':
-      self.escape_special_chars(escape_special_chars)
-    if elements_in_math_mode:
-      self.elements_in_math_mode()
-    if bold_headers:
-      self.bold_headers()
-    bar_str, lines = r" \hline" if hlines else "", []
-    if table_type == 'booktabs':
-      if hlines:
-        print('Warning: Argument "hlines" is ignored for booktabs tables!')
-      bar_str = ""
+    bar_str = self._prepare_latex(
+      table_type=table_type,
+      escape_special_chars=escape_special_chars,
+      elements_in_math_mode=elements_in_math_mode,
+      bold_headers=bold_headers,
+      hlines=hlines,
+    )
+    lines = []
 
     lines.append(f'\\begin{{subtable}}[*]{{{width}}}')
     if stretch:
@@ -252,25 +353,22 @@ class PrintedTable:
     else:
       if label:
         lines.append(rf'  \label{{{label_indentifier}:{label}}}')
-    lines.append(f'  \\begin{{{tabular_env}}}{"" if not tabular_env_opts else f"[{tabular_env_opts}]"}{{{("|" if outer_box else "") + ("|" if table_type == "builtin" else "").join([alignment_map[al] for al in self.alignment]) + ("|" if outer_box else "")}}}')
-    if table_type == 'booktabs':
-      lines.append(r'    \toprule')
-    elif outer_box:
-      lines.append(r'    \hline')
-    lines.append(f'    {" & ".join(f"{self.headers[j]:<{self.column_widths[j]}}" for j in range(self.ncols))} \\\\{bar_str if not table_type == "booktabs" else ""}')
-    if table_type == 'booktabs':
-      lines.append(r'    \midrule')
+    column_spec = self._latex_column_spec(table_type, outer_box)
+    tabular_options = f"[{tabular_env_opts}]" if tabular_env_opts else ""
+    lines.append(
+      f'  \\begin{{{tabular_env}}}{tabular_options}{{{column_spec}}}'
+    )
+    self._append_latex_rule(lines, "top", table_type, outer_box, "    ")
+    lines.append(self._latex_row(self.headers, "    ", bar_str))
+    self._append_latex_rule(lines, "middle", table_type, outer_box, "    ")
     for i in range(self.nrows):
-      lines.append(f'    {" & ".join(f"{self.elements[i][j]:<{self.column_widths[j]}}" for j in range(self.ncols))} \\\\{bar_str if i+1 != self.nrows else ""}')
-    if table_type == 'booktabs':
-      lines.append(r'    \bottomrule')
-    elif outer_box:
-      lines.append(r'    \hline')
+      suffix = bar_str if i + 1 != self.nrows else ""
+      lines.append(self._latex_row(self.elements[i], "    ", suffix))
+    self._append_latex_rule(lines, "bottom", table_type, outer_box, "    ")
     lines.append(f'  \\end{{{tabular_env}}}')
     lines.append(rf'\end{{subtable}}')
 
-    self.reset_table()
-    return linesep.join([f'{(" " * indentation_size) * indentation_level}{line}' for line in lines])
+    return self._finish_latex(lines, indentation_level, indentation_size)
 
   def to_latex_longtable(
       self,
@@ -289,25 +387,20 @@ class PrintedTable:
       elements_in_math_mode:   bool = False
     ) -> str:
 
-    if table_type not in ['builtin', 'booktabs']:
-      raise AssertionError(f'Unrecognized table type "{table_type}"!')
+    bar_str = self._prepare_latex(
+      table_type=table_type,
+      escape_special_chars=escape_special_chars,
+      elements_in_math_mode=elements_in_math_mode,
+      bold_headers=bold_headers,
+      hlines=hlines,
+    )
+    lines = []
 
-    if escape_special_chars not in escape_special_chars_opts:
-      raise AssertionError(f'Argument "escape_special_chars" must be one of {escape_special_chars_opts}!')
-
-    if escape_special_chars != 'none':
-      self.escape_special_chars(escape_special_chars)
-    if elements_in_math_mode:
-      self.elements_in_math_mode()
-    if bold_headers:
-      self.bold_headers()
-    bar_str, lines = r" \hline" if hlines else "", []
-    if table_type == 'booktabs':
-      if hlines:
-        print('Warning: Argument "hlines" is ignored for booktabs tables!')
-      bar_str = ""
-
-    lines.append(f'\\begin{{longtable}}{f"[{table_placement_options}]" if table_placement_options else ""}{{{("|" if outer_box else "") + ("|" if table_type == "builtin" else "").join([alignment_map[al] for al in self.alignment]) + ("|" if outer_box else "")}}}')
+    column_spec = self._latex_column_spec(table_type, outer_box)
+    placement = (
+      f"[{table_placement_options}]" if table_placement_options else ""
+    )
+    lines.append(f'\\begin{{longtable}}{placement}{{{column_spec}}}')
     if stretch:
       lines.append(rf'  \renewcommand{{\arraystretch}}{{{stretch}}}')
     lines.append(rf'  \centering')
@@ -316,33 +409,25 @@ class PrintedTable:
     else:
       if label:
         lines.append(rf'  \label{{{label_indentifier}:{label}}}')
-    if table_type == 'booktabs':
-      lines.append(r'  \toprule')
-    elif outer_box:
-      lines.append(r'  \hline')
-    lines.append(f'  {" & ".join(f"{self.headers[j]:<{self.column_widths[j]}}" for j in range(self.ncols))} \\\\{bar_str if not table_type == "booktabs" else ""}')
-    if table_type == 'booktabs':
-      lines.append(r'  \midrule')
+    self._append_latex_rule(lines, "top", table_type, outer_box, "  ")
+    lines.append(self._latex_row(self.headers, "  ", bar_str))
+    self._append_latex_rule(lines, "middle", table_type, outer_box, "  ")
+
     if copy_headers:
-      lines.append(r'  \endfirsthead')
-      if table_type == 'booktabs':
-        lines.append(r'  \toprule')
-      elif outer_box:
-        lines.append(r'  \hline')
-      lines.append(f'  {" & ".join(f"{self.headers[j]:<{self.column_widths[j]}}" for j in range(self.ncols))} \\\\{bar_str if not table_type == "booktabs" else ""}')
-      if table_type == 'booktabs':
-        lines.append(r'  \midrule')
-      lines.append(r'  \endhead')
+      lines.append(r"  \endfirsthead")
+      self._append_latex_rule(lines, "top", table_type, outer_box, "  ")
+      lines.append(self._latex_row(self.headers, "  ", bar_str))
+      self._append_latex_rule(lines, "middle", table_type, outer_box, "  ")
+      lines.append(r"  \endhead")
+
     for i in range(self.nrows):
-      lines.append(f'  {" & ".join(f"{self.elements[i][j]:<{self.column_widths[j]}}" for j in range(self.ncols))} \\\\{bar_str if i+1 != self.nrows else ""}')
-    if table_type == 'booktabs':
-      lines.append(r'  \bottomrule')
-    elif outer_box:
-      lines.append(r'  \hline')
+      suffix = bar_str if i + 1 != self.nrows else ""
+      lines.append(self._latex_row(self.elements[i], "  ", suffix))
+
+    self._append_latex_rule(lines, "bottom", table_type, outer_box, "  ")
     lines.append(rf'\end{{longtable}}')
 
-    self.reset_table()
-    return linesep.join([f'{(" " * indentation_size) * indentation_level}{line}' for line in lines])
+    return self._finish_latex(lines, indentation_level, indentation_size)
 
   def write_latex_table(self, out_file, **kwargs) -> None:
     with open(out_file, 'w') as f:
@@ -363,8 +448,16 @@ class PrintedTable:
       if exists(fyle):
         remove(fyle)
 
+  def _text_border(self, left, fill, separator, right) -> str:
+    parts = "".join(
+      fill * (width + 2) + separator
+      for width in self.column_widths
+    )
+    return (left + parts)[:-1] + right
+
   def __str__(self) -> str:
     lines = []
+
     # Create table header
     table_header = '│'
     for i, header in enumerate(self.headers):
@@ -372,21 +465,15 @@ class PrintedTable:
     table_header = table_header[:-1] + '│'
     table_width = len(table_header)
 
-    divider = '┌'
-    for v in self.column_widths:
-      divider += ('─' * (v + 2)) + '┬'
-    divider = divider[:-1] + '┐'
-      # Print title
+    # Print title and top border
     if self.title:
       lines.append(f'{self.title:^{table_width}}')
-    lines.append(divider)
-    # Print the header
+    lines.append(self._text_border('┌', '─', '┬', '┐'))
+
+    # Print the header and divider
     lines.append(table_header)
-    divider = '╞'
-    for v in self.column_widths:
-      divider += ('═' * (v + 2)) + '╪'
-    divider = divider[:-1] + '╡'
-    lines.append(divider)
+    lines.append(self._text_border('╞', '═', '╪', '╡'))
+
     # Print the body
     for i in range(self.nrows):
       line = '│'
@@ -394,12 +481,8 @@ class PrintedTable:
         line += f' {self.elements[i][j]:{self.alignment[j]}{self.column_widths[j]}} ┆'
       line = line[:-1] + '│'
       lines.append(line)
-    divider = '└'
-    for v in self.column_widths:
-      divider += ('─' * (v + 2)) + '┴'
-    divider = divider[:-1] + '┘'
-    lines.append(divider)
 
+    lines.append(self._text_border('└', '─', '┴', '┘'))
     return linesep.join(lines)
 
 def write_latex_table(
@@ -432,4 +515,5 @@ def write_latex_table(
       lines.append(table.to_latex_subtable(indentation_level=indentation_level+1, indentation_size=indentation_size))
   lines.append(rf'\end{{table}}')
   with open(out_file, 'w') as f:
-    [f.write(line) for line in linesep.join([f'{(" " * indentation_size) * indentation_level}{line}' for line in lines])]
+    prefix = (" " * indentation_size) * indentation_level
+    f.write(linesep.join(f"{prefix}{line}" for line in lines))
